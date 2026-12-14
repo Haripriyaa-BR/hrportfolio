@@ -1,0 +1,17 @@
+{
+  "name": "secure-portfolio",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Run the portfolio without Docker (development mode): npm run setup, then npm run dev",
+  "scripts": {
+    "setup": "node scripts/dev.mjs setup",
+    "dev": "concurrently -k -n api,web -c yellow,cyan \"node scripts/dev.mjs backend\" \"npm --prefix frontend run dev\"",
+    "dev:backend": "node scripts/dev.mjs backend",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "test": "node scripts/dev.mjs test",
+    "build": "npm --prefix frontend run build"
+  },
+  "devDependencies": {
+    "concurrently": "9.1.0"
+  }
+}

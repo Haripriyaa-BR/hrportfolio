@@ -1,0 +1,193 @@
+# Secure portfolio stack.  Start: docker compose up --build -d   Stop: docker compose down
+# Traffic path:  browser -> edge (Nginx limits) -> waf (ModSecurity+CRS) -> web (static + /api proxy) -> backend -> db/redis
+name: portfolio
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }
+
+x-backend-env: &backend-env
+  DATABASE_URL: postgresql+psycopg://portfolio:${POSTGRES_PASSWORD:?run scripts/setup.ps1 first}@db:5432/portfolio
+  REDIS_URL: redis://:${REDIS_PASSWORD:?run scripts/setup.ps1 first}@redis:6379/0
+  SECRET_KEY: ${SECRET_KEY:?run scripts/setup.ps1 first}
+  ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost,http://127.0.0.1}
+  COOKIE_SECURE: ${COOKIE_SECURE:-false}
+  TRUST_PROXY_HEADERS: "true"   # safe: only the edge proxy can reach the backend, and it overwrites X-Client-IP
+  UPLOAD_DIR: /data/uploads
+
+x-hardening: &hardening
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  logging: *logging
+
+services:
+  # ───────── public entry point (the only published port) ─────────
+  edge:
+    <<: *hardening
+    image: nginxinc/nginx-unprivileged:1.27-alpine
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${HTTP_PORT:-80}:8080"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/snippets:/etc/nginx/snippets:ro
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    depends_on:
+      waf: { condition: service_started }
+    networks: [net_edge]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/edge-health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy: { resources: { limits: { cpus: "1.0", memory: 256M } } }
+
+  # ───────── WAF: ModSecurity + OWASP Core Rule Set ─────────
+  waf:
+    <<: *hardening
+    image: ${WAF_IMAGE:-owasp/modsecurity-crs:nginx}
+    environment:
+      PORT: "8080"
+      BACKEND: http://web:8080
+      PROXY: "1"
+      MODSEC_RULE_ENGINE: ${WAF_MODE:-DetectionOnly}
+      PARANOIA: ${WAF_PARANOIA:-1}
+      ANOMALY_INBOUND: "5"
+      ANOMALY_OUTBOUND: "4"
+      MODSEC_AUDIT_ENGINE: RelevantOnly
+    volumes:
+      - ./waf/rules/before-crs-exclusions.conf:/etc/modsecurity.d/owasp-crs/rules/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf:ro
+    depends_on:
+      web: { condition: service_healthy }
+    networks: [net_edge, net_waf]
+    healthcheck:
+      # informational: bash /dev/tcp probe (edge only waits for "started", so this can never block startup)
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/8080' || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+    deploy: { resources: { limits: { cpus: "1.0", memory: 512M } } }
+
+  # ───────── static frontend + /api proxy ─────────
+  web:
+    <<: *hardening
+    build: ./frontend
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    depends_on:
+      backend: { condition: service_healthy }
+    networks: [net_waf, net_app]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy: { resources: { limits: { cpus: "0.5", memory: 128M } } }
+
+  # ───────── API ─────────
+  backend:
+    <<: *hardening
+    build: { context: ./backend, target: runtime }
+    environment: *backend-env
+    volumes:
+      - uploads:/data/uploads
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    networks: [net_app, net_data]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/api/ready', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    deploy: { resources: { limits: { cpus: "1.0", memory: 512M } } }
+
+  # ───────── one-shot database migration ─────────
+  migrate:
+    build: { context: ./backend, target: runtime }
+    command: ["alembic", "upgrade", "head"]
+    environment: *backend-env
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+    depends_on:
+      db: { condition: service_healthy }
+    networks: [net_data]
+
+  # ───────── data stores: internal network only, NO published ports ─────────
+  db:
+    <<: *hardening
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: portfolio
+      POSTGRES_USER: portfolio
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run scripts/setup.ps1 first}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [net_data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U portfolio -d portfolio"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    deploy: { resources: { limits: { cpus: "1.0", memory: 512M } } }
+
+  redis:
+    <<: *hardening
+    image: redis:7-alpine
+    # Rate-limit counters only: no persistence, bounded memory, keys always have a TTL.
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --save '' --appendonly no --maxmemory 64mb --maxmemory-policy volatile-lru"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?run scripts/setup.ps1 first}
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    read_only: true
+    tmpfs: ["/data"]
+    cap_drop: [ALL]
+    networks: [net_data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    deploy: { resources: { limits: { cpus: "0.5", memory: 128M } } }
+
+  # ───────── tests (not started by default): docker compose --profile test run --rm <name> ─────────
+  backend-tests:
+    profiles: ["test"]
+    build: { context: ./backend, target: test }
+    network_mode: none          # unit tests use SQLite + fakeredis, no network needed
+
+  integration:
+    profiles: ["test"]
+    build: { context: ./backend, target: test }
+    command: ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "/integration"]
+    environment:
+      BASE_URL: http://edge:8080
+      ORIGIN: http://localhost
+      EXPECT_WAF_MODE: ${WAF_MODE:-DetectionOnly}
+    volumes:
+      - ./tests/integration:/integration:ro
+    depends_on:
+      edge: { condition: service_healthy }
+    networks: [net_edge]
+
+networks:
+  net_edge: {}                    # edge <-> waf (edge publishes the host port)
+  net_waf: { internal: true }     # waf <-> web
+  net_app: { internal: true }     # web <-> backend
+  net_data: { internal: true }    # backend/migrate <-> db/redis (no outside access at all)
+
+volumes:
+  pgdata: { name: portfolio_pgdata }
+  uploads: { name: portfolio_uploads }
